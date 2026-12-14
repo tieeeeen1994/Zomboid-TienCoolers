@@ -1,3 +1,0 @@
-1.5.5
-
-- Build 42.23: a bag of ice that runs out while you carry it is removed on the server too. The game stopped sending that removal from a player's game, so the spent bag came back at the next login.
