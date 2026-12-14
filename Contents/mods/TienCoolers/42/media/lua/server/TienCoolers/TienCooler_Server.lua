@@ -188,6 +188,17 @@ local function onSetCatching(player, args)
     end
 end
 
+-- A spent bag of ice a client cleared out of what its own player carries (CF.removeItem: on
+-- Build 42.23 a client's sendRemoveItemFromContainer sends nothing). Looked up in the asking
+-- player's own inventory only, and only cold sources, so the command can remove nothing else.
+local function onRemoveCarried(player, args)
+    if not player or not isNumber(args.item) then return end
+    local item = player:getInventory():getItemWithIDRecursiv(args.item)
+    if not item or not CF.icePower(item) then return end
+    local container = item:getContainer()
+    if container then CF.removeItem(container, item) end
+end
+
 local CARRIED_MS = 10000
 local lastCarried = nil
 
@@ -237,6 +248,8 @@ local function onClientCommand(module, command, player, args)
         if container then onSetFreezing(container, args) end
     elseif command == "setCatching" and type(args) == "table" then
         onSetCatching(player, args)
+    elseif command == "removeCarried" and type(args) == "table" then
+        onRemoveCarried(player, args)
     elseif command == "version" then
         sendServerCommand(player, "TienCoolers", "version", { v = CF.VERSION })
     end

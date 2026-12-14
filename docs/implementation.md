@@ -359,8 +359,11 @@ preference. `sendAddItemToContainer` and `sendItemStats` only do anything on a s
 (both check `GameServer.server` and nothing else), so a plastic bag a client hands back,
 or water it pours into a bottle, exists on that client alone: the server never saves it,
 and moving it later asks the server for an item it has never heard of. Removal alone
-would work from a client, since `sendRemoveItemFromContainer` does have a client branch,
-but it cannot be split from handing the bag back. A client that removed a spent bag
+works from a client, but it cannot be split from handing the bag back. (Up to 42.22
+`sendRemoveItemFromContainer` had a client branch; Build 42.23 dropped it, so since 1.5.5
+`CF.removeItem` on a client removes its own copy and sends a `removeCarried` command with the
+item's id, which the server looks up in that player's own inventory, cold sources only, and
+removes with the usual send. Same path on 42.22.) A client that removed a spent bag
 itself would leave the server with nothing to notice was spent. So `CF.serverClearsIce`
 moves the removal to the server whenever something only a server can do goes with it:
 `ReworkedIce` is on, or the bag noted a plastic bag to return. With it off and nothing

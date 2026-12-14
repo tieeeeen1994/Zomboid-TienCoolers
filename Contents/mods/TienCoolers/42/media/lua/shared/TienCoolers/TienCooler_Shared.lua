@@ -569,8 +569,21 @@ function CF.addItem(container, fullType)
     return item
 end
 
+-- On a client this only ever runs on what its own player carries (CF.ownsContainer). Build
+-- 42.23 made sendRemoveItemFromContainer a server-only call (LuaManager ~12311 in 42.23.0-RC4:
+-- the client branch is gone), so a spent bag a client cleared stayed in the server's copy, the
+-- one that is saved, and came back at the next login. So a client asks the server by command
+-- instead, on 42.22 too (one path for both builds); the server's removal comes back to this
+-- client as a no-op.
 function CF.removeItem(container, item)
     container:Remove(item)
+    if isClient() then
+        local player = CF.carryingPlayer(container)
+        if player and player:isLocalPlayer() then
+            sendClientCommand(player, "TienCoolers", "removeCarried", { item = item:getID() })
+        end
+        return
+    end
     sendFrom(container, function() sendRemoveItemFromContainer(container, item) end)
 end
 
