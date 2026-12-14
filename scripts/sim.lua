@@ -822,7 +822,7 @@ net.packets = {}
 clock.hours = 500
 CF.processTopLevel(me:getInventory())
 passed = reportStr("the spent bag's removal is transmitted",
-    net.sent("remove:TienCoolers.IceBag"), 1) and passed
+    net.sent("command:removeCarried"), 1) and passed
 
 -- Loading, before the player has been put down anywhere. The player object exists well
 -- before that happens and the inventory window is built in the gap - ISPlayerData makes
@@ -2755,12 +2755,30 @@ function checkTrunkCooler()
     passed = reportStr("  a carried cooler's removal still goes to its carrier", net.lastRoute, "player") and passed
     me.inventory:Remove(carried)
 
-    -- A client never re-routes: its sends go to the server, not to players.
+    -- Build 42.23: a client's sendRemoveItemFromContainer sends nothing, so a client asks the
+    -- server by command for what its own player carries. The server takes it from the asking
+    -- player's inventory, and only if it is a cold source.
+    local mine = me.inventory:add(newBag("Base.Cooler"))
+    local spent = mine.inventory:AddItem(CF.ICE_BAG)
     net.client, net.server = true, false
-    local clientIce = cooler.inventory:AddItem(CF.ICE_BAG)
-    net.lastRoute = nil
-    CF.removeItem(cooler.inventory, clientIce)
-    passed = reportStr("  and a client's send is left alone", net.lastRoute == oldSpot, true) and passed
+    net.lastRoute, net.lastCommand = nil, nil
+    CF.removeItem(mine.inventory, spent)
+    local sent = net.lastCommand
+    passed = reportStr("  a client asks the server to remove what it carries",
+        sent and sent.command == "removeCarried" and sent.args.item == spent:getID(), true) and passed
+    passed = reportStr("  and sends no container packet", net.lastRoute == nil, true) and passed
+
+    net.client, net.server = false, true
+    mine.inventory:add(spent)                                     -- the server's copy still has it
+    handlers.OnClientCommand("TienCoolers", "removeCarried", me, sent.args)
+    passed = reportStr("  the server then removes it",
+        me.inventory:getItemWithIDRecursiv(spent:getID()) == nil, true) and passed
+    local food = mine.inventory:AddItem(CF.PLASTIC_BAG)
+    handlers.OnClientCommand("TienCoolers", "removeCarried", me, { item = food:getID() })
+    passed = reportStr("  but nothing that is not a cold source",
+        me.inventory:getItemWithIDRecursiv(food:getID()) == food, true) and passed
+    handlers.OnClientCommand("TienCoolers", "removeCarried", me, { item = "junk" })
+    me.inventory:Remove(mine)
     net.client, net.server = false, false
 end
 checkTrunkCooler()

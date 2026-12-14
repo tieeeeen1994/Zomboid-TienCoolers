@@ -19,7 +19,7 @@ reported hang (eggs into an iced cooler in a trunk) was Zomboid Fixes B42's fast
 fix (`BagContentsSync`) is in that mod. To verify on the server: a spent bag in a trunk cooler disappears for a
 watching player.
 
-Build 42.23 (2026-12-14, not played): a client's `sendRemoveItemFromContainer` sends nothing there (42.23.0-RC4
+1.5.5, Build 42.23 (2026-12-14, not played): a client's `sendRemoveItemFromContainer` sends nothing there (42.23.0-RC4
 `LuaManager` ~12311, server only), so spent ice a client cleared from its own carried bags (Reworked Ice off, the
 default) stayed in the server's saved copy. `CF.removeItem` now sends a `removeCarried` command from a client on both
 builds (docs, Multiplayer). To verify on the server: a carried bag of ice running out is gone after a relog.
@@ -59,6 +59,7 @@ builds (docs, Multiplayer). To verify on the server: a carried bag of ice runnin
 
 ## Conventions
 
+- Each release: `changenotes.txt` at the repo root (the Workshop change note, first line the bare version).
 - `modversion` in mod.info and `CF.VERSION` in the shared file must match (the client/server handshake compares them;
   they had drifted to 1.5.3 / 1.5.1 before 1.5.4).
 - The Lua source is heavily commented, reasoning included; keep new code in that style.
