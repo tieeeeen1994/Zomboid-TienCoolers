@@ -31,8 +31,9 @@ Put a Bag of Ice in any cooler, including the Beer, Meat, Soda and Seafood coole
 food inside rots more slowly. The cooler is labelled *(Iced)* while the ice lasts, and
 chilled items are tinted blue.
 
-A full bag lasts about two days inside a cooler, melts much faster outside one and runs out
-sooner in hot weather. A melted bag refreezes in a powered freezer.
+A full bag lasts about two days inside a cooler, melts much faster outside one, runs out
+sooner in the heat and does not melt at or below freezing. A melted bag refreezes in a
+powered freezer. Frozen food thaws more slowly on ice.
 
 Bags of Ice can be found in freezers. To make your own, right-click water in
 any powered fridge or freezer, chest freezers included, and choose *Freeze Into Ice*. Water

@@ -1,0 +1,7 @@
+1.5.6
+
+- Food and ice inside a bag in a cooler (a lunchbox, for example) now count: the food is kept cold and the ice cools the cooler. A cooler inside a cooler works on its own ice.
+- Frozen food thaws more slowly in a cooler with ice, following Cooling Strength: about 2 hours instead of 1.5 at the default, up to the 3 hours of a powered fridge.
+- Ice no longer melts at 0 C or below, and it melts by the air where it is: the room indoors, the cabin in a car, and any fire or stove nearby. It used to follow the outdoor weather everywhere.
+- Fixed "Spawn Ice in Freezers" being ignored when switched off and continuing a single player save. Freezers already looted or visited keep the ice they have.
+- Less work around large amounts of loot: containers near you are checked at most once every 2 seconds instead of on every step and turn.

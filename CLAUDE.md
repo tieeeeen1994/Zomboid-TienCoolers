@@ -24,6 +24,14 @@ watching player.
 default) stayed in the server's saved copy. `CF.removeItem` now sends a `removeCarried` command from a client on both
 builds (docs, Multiplayer). To verify on the server: a carried bag of ice running out is gone after a relog.
 
+1.5.6 (2026-12-23, not played): bags inside a cooler, slower thawing, ice by local air temperature,
+`SpawnIceInLoot` on continued single player saves, and a 2 s per-container limit on client passes (docs have each).
+To verify in game: (1) single player save with Spawn Ice in Freezers off, quit to desktop, continue: unvisited freezers
+hold no ice; (2) on the server, frozen meat in a carried iced cooler stays frozen when taken out and after a relog;
+(3) food in a lunchbox in a carried cooler, the same; (4) ice in a cooler outdoors below 0 C keeps its charge, and
+melts indoors with the power on; (5) walking around a stocked base with the loot window open, compared with 1.5.5
+(the cost was never timed, only the number of passes counted).
+
 ## Where the time goes (the 1.5.4 fix)
 
 - A pass works from timestamps on the items, so how often it runs decides when the work happens, not how much: a
@@ -46,7 +54,7 @@ builds (docs, Multiplayer). To verify on the server: a carried bag of ice runnin
 
 ## Testing
 
-- `scripts/sim.lua` fakes the PZ API and runs all three Lua files (321 checks). From `scripts/`:
+- `scripts/sim.lua` fakes the PZ API and runs all three Lua files (364 checks). From `scripts/`:
   `PYTHONPATH=<scratch>/lupa py -c "import lupa,io; lupa.LuaRuntime().execute(io.open('sim.lua').read())"`
   (`py -m pip install --target <scratch>/lupa lupa`). It must end with `ALL CHECKS PASSED`.
 - When the mod starts calling a new game API, the sim needs a stub for it, or it stops part way with a nil call (1.5.3

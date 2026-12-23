@@ -19,7 +19,7 @@ local CF = TienCoolers
 -- at login: a dedicated server only picks up a new Workshop build when it restarts,
 -- and half this mod lives on the server, so a stale one fails in ways that look like
 -- bugs (nothing works on the ground, nothing works in a fridge).
-CF.VERSION = "1.5.5"
+CF.VERSION = "1.5.6"
 
 -- Prints what the mod is doing with containers it does not own, on both machines, at
 -- most a line a minute. Set true when a server needs tracing.
@@ -151,16 +151,76 @@ function CF.coolFactor()
     return 1.0 - strength * (1.0 - CF.fridgeFactor())
 end
 
--- Ice melts faster in a Kentucky summer than in a January cold snap.
-function CF.tempMult()
-    local temp = 20.0
-    local cm = getClimateManager()
-    if cm then
-        local ok, t = pcall(function() return cm:getTemperature() end)
-        if ok and t then temp = t end
+-- Percent of its frozenness food loses an hour in the open: Food.updateFreezing thaws it
+-- from 100 to 0 in an hour and a half.
+CF.THAW_RATE = 100.0 / 1.5
+
+-- The same scale for thawing. A powered fridge makes frozen food take twice as long to
+-- thaw, whatever Refrigeration Effectiveness says, so that is the end a Cooling Strength
+-- of 1 reaches, and a cooler never beats a fridge at this either.
+function CF.thawFactor()
+    local strength = CF.opt("CoolStrength", 0.5)
+    if strength < 0.0 then strength = 0.0 end
+    if strength > 1.0 then strength = 1.0 end
+    return 1.0 - strength * 0.5
+end
+
+-- An item's modData if it has any, else nil. getModData() creates a table on an item that
+-- has none, and most of what a pass walks past is loot this mod never wrote anything on.
+local function notes(item)
+    if item:hasModData() then return item:getModData() end
+    return nil
+end
+CF.notes = notes
+
+-- Where in the world an item is, however many bags deep: its square, and the car it is in
+-- if it is in one. Nil for a square nobody can name.
+--
+-- The holder is asked before the parent, because a bag that was dropped once keeps the
+-- spot it lay on as its container's parent after it is picked up again.
+local function whereabouts(item)
+    for _ = 1, 8 do
+        if item:hasWorldItem() then return item:getWorldItem():getSquare(), nil end
+        local container = item:getContainer()
+        if not container then return nil, nil end
+        local holder = container:getContainingItem()
+        if not holder then
+            local parent = container:getParent()
+            if not parent then return nil, nil end
+            local car = nil
+            if instanceof(parent, "BaseVehicle") then
+                car = parent
+            elseif instanceof(parent, "IsoPlayer") then
+                car = parent:getVehicle()
+            end
+            return parent:getSquare(), car
+        end
+        item = holder
     end
+    return nil, nil
+end
+
+-- The air around an item, in Celsius: the weather outdoors, the room indoors, a car's
+-- cabin in a car, and whatever a stove or a campfire beside it adds. This is the number
+-- the game works a character's own temperature out from.
+function CF.airTemperature(item)
+    local cm = getClimateManager()
+    if not cm then return 20.0 end
+    local ok, temp = pcall(function()
+        local square, car = whereabouts(item)
+        if not square then return cm:getTemperature() end
+        if car then return cm:getAirTemperatureForSquare(square, car) end
+        return cm:getAirTemperatureForSquare(square)
+    end)
+    return ok and temp or 20.0
+end
+
+-- Ice melts faster in a Kentucky summer than in a January cold snap, and not at all in
+-- air at or below freezing.
+function CF.tempMult(item)
+    local temp = CF.airTemperature(item)
+    if temp <= 0 then return 0.0 end
     local m = 0.5 + temp / 40.0
-    if m < 0.2 then m = 0.2 end
     if m > 2.0 then m = 2.0 end
     return m
 end
@@ -730,10 +790,56 @@ end
 
 --[[ Food ageing ]]
 
+-- Hand back part of the thawing, the way CF.ageFood hands back part of the ageing. Runs
+-- right after the game caught the item up. Returns true when the food would have thawed
+-- by now but the cooler kept it frozen, so that the caller takes back its ageing too:
+-- frozen food does not age.
+--
+-- tcThaw is how frozen the food was at the last look, tcFrozen whether the game called it
+-- frozen then. The two are not the same thing: food is frozen from the moment it reaches
+-- 100 until it is back at 0, and food on its way up to 100 is not frozen yet.
+local function slowThaw(item, md, factor, dt, sameCooler)
+    local left = item:getFreezingTime()
+    local prev, wasFrozen = md.tcThaw, md.tcFrozen
+    if left <= 0 and prev == nil then return false end
+
+    local kept = false
+    if sameCooler and prev ~= nil and left < prev and factor < 1.0 then
+        local thawed, cap = prev - left, dt * CF.THAW_RATE
+        local new = left
+        if left > 0 then
+            new = left + (thawed < cap and thawed or cap) * (1.0 - factor)
+        elseif thawed <= cap + 0.01 then
+            -- At 0 the game stops counting, so work out where the cooler would have it. More
+            -- thawing than this interval has room for was done somewhere else, and food that
+            -- came back thawed stays thawed.
+            new = prev - cap * factor
+        end
+        if new > left then
+            kept = wasFrozen == true and not item:isFrozen()
+            item:setFreezingTime(new)
+            if kept then
+                item:setFrozen(true)
+                -- The server's own catch-up may just have told everyone it thawed.
+                sendItemStats(item)
+            end
+            left = item:getFreezingTime()
+        end
+    end
+
+    if left > 0 then
+        md.tcThaw, md.tcFrozen = left, item:isFrozen()
+    else
+        md.tcThaw, md.tcFrozen = nil, nil
+    end
+    return kept
+end
+
 -- Hand back part of the ageing the game applied to this item since we last saw it.
 -- `dt` bounds how much of that ageing can have happened inside the cooler, so an item
 -- dropped into a full cooler cannot claim credit for rotting it did on a shelf.
-function CF.ageFood(item, factor, dt, rotSpeed, coolerId)
+-- `thaw` is the same as `factor` for thawing, and left out where nothing slows it.
+function CF.ageFood(item, factor, dt, rotSpeed, coolerId, thaw)
     if not instanceof(item, "Food") then return end
 
     -- The game does not age food as time passes. It ages food when something asks it
@@ -760,6 +866,12 @@ function CF.ageFood(item, factor, dt, rotSpeed, coolerId)
     local md = item:getModData()
     local age = item:getAge()
     local prev = md.tcAge
+
+    if slowThaw(item, md, thaw or 1.0, dt, md.tcCooler == coolerId)
+            and prev ~= nil and prev < age then
+        item:setAge(prev)
+        age = item:getAge()
+    end
 
     -- Rotten food has nothing left to save, but only food that was rotten the last time we
     -- looked. A player back from a few days away brings the whole absence in one lump, and
@@ -829,7 +941,8 @@ end
 -- it only means anything inside a cooler: CF.processItem clears it anywhere else, so a
 -- bottle taken out and put back has to be set again.
 function CF.isCatching(item)
-    return item:getModData().tcCatch == true
+    local md = notes(item)
+    return md ~= nil and md.tcCatch == true
 end
 
 -- Part of Reworked Ice, off unless the sandbox turns it on.
@@ -858,6 +971,31 @@ end
 function CF.stopCatching(item)
     item:getModData().tcCatch = nil
     CF.syncModData(item)
+end
+
+-- What a cooler keeps cold: everything in it, and everything in the bags in it, so a
+-- lunchbox put in a cooler is as cold as the steak beside it. A cooler inside a cooler is
+-- not opened: it keeps its own ice and its own clock, and comes back in the second list
+-- for the caller to run a pass of its own on.
+local function coolerContents(inventory)
+    local contents, coolers = {}, {}
+    local function gather(container, depth)
+        local list = container:getItems()
+        for i = 0, list:size() - 1 do
+            local item = list:get(i)
+            if CF.isCoolerBag(item) then
+                coolers[#coolers + 1] = item
+            else
+                contents[#contents + 1] = item
+                if depth < MAX_NESTING and item:IsInventoryContainer() then
+                    local inside = item:getInventory()
+                    if inside then gather(inside, depth + 1) end
+                end
+            end
+        end
+    end
+    gather(inventory, 0)
+    return contents, coolers
 end
 
 -- Run what one bag has just melted, `water` bagfuls of it, into the catching containers,
@@ -902,12 +1040,11 @@ function CF.settleIce(inventory, melts)
     if not inventory then return end
 
     local bags, catchers = {}, {}
-    local list = inventory:getItems()
-    for i = 0, list:size() - 1 do
-        local item = list:get(i)
+    for _, item in ipairs((coolerContents(inventory))) do
         if CF.icePower(item) then
             bags[#bags + 1] = item
-        elseif CF.isCatching(item) and item:getFluidContainer() then
+        elseif item:getContainer() == inventory and CF.isCatching(item)
+                and item:getFluidContainer() then
             catchers[#catchers + 1] = item
         end
     end
@@ -959,7 +1096,7 @@ function CF.tickIce(item, isCold)
 
     local life = CF.opt("IceLifeHours", 48.0) * CF.opt("IceLifeOutsideMult", 0.2)
     if life <= 0 then life = 1 end
-    charge = charge - dt * CF.tempMult() / life
+    charge = charge - dt * CF.tempMult(item) / life
     if charge <= 0 then
         CF.setCharge(item, 0)
         CF.destroyIce(item)
@@ -1037,7 +1174,8 @@ function CF.canFreezeWater(item)
 end
 
 function CF.isFreezingWater(item)
-    return item:getModData().tcFreezing == true
+    local md = notes(item)
+    return md ~= nil and md.tcFreezing == true
 end
 
 -- The mark is the one piece of this mod's state a player can see in a menu, so it has
@@ -1141,8 +1279,8 @@ local function markedWater(inventory, now)
     local list = inventory:getItems()
     for i = 0, list:size() - 1 do
         local item = list:get(i)
-        local md = item:getModData()
-        if md.tcFreezing then
+        local md = notes(item)
+        if md and md.tcFreezing then
             local fluid = item:getFluidContainer()
             local amount = fluid and fluid:getAmount() or 0
             if amount > 0 and fluidIsFreezable(fluid) then
@@ -1349,8 +1487,8 @@ local function reworkedFreezing(inventory, isCold)
     local list = inventory:getItems()
     for i = 0, list:size() - 1 do
         local item = list:get(i)
-        local md = item:getModData()
-        if md.tcFreezing then
+        local md = notes(item)
+        if md and md.tcFreezing then
             if not isCold then
                 CF.stopFreezingWater(item)
             elseif not item:getFluidContainer() then
@@ -1424,8 +1562,8 @@ local function classicProgress(inventory)
     local list = inventory:getItems()
     for i = 0, list:size() - 1 do
         local item = list:get(i)
-        local md = item:getModData()
-        if md.tcFreezing then
+        local md = notes(item)
+        if md and md.tcFreezing then
             local fluid = item:getFluidContainer()
             local amount = fluid and fluid:getAmount() or 0
             if amount > 0 then
@@ -1447,8 +1585,8 @@ local function classicFreezing(inventory, isCold)
     local list = inventory:getItems()
     for i = 0, list:size() - 1 do
         local item = list:get(i)
-        local md = item:getModData()
-        if md.tcFreezing then
+        local md = notes(item)
+        if md and md.tcFreezing then
             if not isCold then
                 CF.stopFreezingWater(item)
             else
@@ -1594,9 +1732,10 @@ function CF.updateCoolerName(coolerItem, iced)
 end
 
 -- Melt the ice in one cooler and roll back the rot it prevented.
-function CF.processCooler(coolerItem, isCold)
+function CF.processCooler(coolerItem, isCold, depth)
     local inventory = coolerItem:getInventory()
-    if not inventory then return end
+    depth = depth or 0
+    if not inventory or depth > MAX_NESTING then return end
 
     local id = coolerId(coolerItem)
     local md = coolerItem:getModData()
@@ -1604,11 +1743,8 @@ function CF.processCooler(coolerItem, isCold)
     local last = md.tcLast
     md.tcLast = now
 
-    local contents = {}
-    local list = inventory:getItems()
-    for i = 0, list:size() - 1 do
-        contents[#contents + 1] = list:get(i)
-    end
+    local contents, coolers = coolerContents(inventory)
+    for _, inner in ipairs(coolers) do CF.processCooler(inner, isCold, depth + 1) end
 
     local iceItems, totalIce = {}, 0.0
     for _, item in ipairs(contents) do
@@ -1672,19 +1808,20 @@ function CF.processCooler(coolerItem, isCold)
     local coverage = 0.0
     local melts = nil
     if totalIce > 0 then
-        local meltPerHour = CF.tempMult() / CF.opt("IceLifeHours", 48.0)
-        local covered = totalIce / meltPerHour
-        if covered > dt then covered = dt end
+        local meltPerHour = CF.tempMult(coolerItem) / CF.opt("IceLifeHours", 48.0)
+        local covered = dt                      -- below freezing nothing melts
+        if meltPerHour * dt > totalIce then covered = totalIce / meltPerHour end
         coverage = covered / dt
         melts = consumeIce(iceItems, covered * meltPerHour)
     end
 
     local factor = coverage * CF.coolFactor() + (1.0 - coverage)
+    local thaw = coverage * CF.thawFactor() + (1.0 - coverage)
     local rotSpeed = CF.foodRotSpeed()
     -- Partly melted ice reads as a partial chill rather than snapping back to warm.
     local chillTarget = 1.0 - coverage * (1.0 - CF.COOLER_HEAT)
     for _, item in ipairs(contents) do
-        CF.ageFood(item, factor, dt, rotSpeed, id)
+        CF.ageFood(item, factor, dt, rotSpeed, id, thaw)
         if coverage > 0 and not CF.icePower(item) then
             CF.chill(item, chillTarget)
         end
@@ -1693,10 +1830,10 @@ function CF.processCooler(coolerItem, isCold)
 end
 
 -- What the client carrying these coolers has worked out about them, as ids and numbers
--- so it survives the wire: for each cooler, the age of every piece of food in it and the
--- charge of every cold source. Run it after the pass, so every cooler has its id and
--- every number is the settled one. Coolers inside bags are found the same way the pass
--- finds them.
+-- so it survives the wire: for each cooler, the age of every piece of food in it, how
+-- frozen it still is, and the charge of every cold source. Run it after the pass, so every
+-- cooler has its id and every number is the settled one. Coolers inside bags are found the
+-- same way the pass finds them.
 function CF.reportCarried(inventory, depth, coolers)
     coolers = coolers or {}
     depth = depth or 0
@@ -1710,17 +1847,19 @@ function CF.reportCarried(inventory, depth, coolers)
             local inside = item:getInventory()
             if tag and inside then
                 local entries = {}
-                local contents = inside:getItems()
-                for j = 0, contents:size() - 1 do
-                    local content = contents:get(j)
+                for _, content in ipairs((coolerContents(inside))) do
                     if CF.icePower(content) then
                         entries[#entries + 1] = { id = content:getID(), charge = CF.getCharge(content) }
                     elseif instanceof(content, "Food") then
-                        entries[#entries + 1] = { id = content:getID(), age = content:getAge() }
+                        local thaw = content:getFreezingTime()
+                        entries[#entries + 1] = { id = content:getID(), age = content:getAge(),
+                                                  thaw = thaw > 0 and thaw or nil }
                     end
                 end
                 coolers[#coolers + 1] = { id = item:getID(), tag = tag, items = entries }
             end
+            -- For the coolers inside this one, which answer for themselves.
+            CF.reportCarried(inside, depth + 1, coolers)
         elseif item:IsInventoryContainer() then
             CF.reportCarried(item:getInventory(), depth + 1, coolers)
         end
@@ -1771,17 +1910,21 @@ CF.leaveCoolers = nil
 function CF.processItem(item, isCold, depth)
     if CF.isCoolerBag(item) then
         noteWork()
-        if not CF.leaveCoolers then CF.processCooler(item, isCold) end
+        if not CF.leaveCoolers then CF.processCooler(item, isCold, depth) end
     elseif CF.icePower(item) then
         noteWork()
         CF.tickIce(item, isCold)
     else
-        local md = item:getModData()
-        if md.tcFreezing then noteWork() end
-        -- Everything in a cooler goes through processCooler instead, so anything reaching
-        -- here has been taken out of one and is not catching anything any more.
-        if md.tcCatch then CF.stopCatching(item) end
-        CF.tickFreezing(item, isCold)
+        local md = notes(item)
+        if md then
+            -- Everything in a cooler goes through processCooler instead, so anything
+            -- reaching here has been taken out of one and is not catching any more.
+            if md.tcCatch then CF.stopCatching(item) end
+            if md.tcFreezing then
+                noteWork()
+                CF.tickFreezing(item, isCold)
+            end
+        end
         -- getInventory() only exists on InventoryContainer; asking a plain item
         -- (an equipped belt, say) for one is an error, not a nil.
         if item:IsInventoryContainer() then
@@ -1833,12 +1976,18 @@ function CF.processTopLevel(inventory)
     -- The loot window gives a cooler bag its own container button, so this can be
     -- handed the inside of a cooler. Walking that as an ordinary container would melt
     -- the ice in it at the out-in-the-open rate and never label or rebate anything, so
-    -- go back up to the cooler itself and process it as one.
-    local held = inventory:getContainingItem()
-    if held and CF.isCoolerBag(held) then
-        local outer = held:getContainer()
-        CF.processItem(held, outer ~= nil and containerIsCold(outer) or false, 0)
-        return passWork > 0
+    -- go back up to the cooler itself and process it as one. The same goes for a bag in a
+    -- cooler, which some inventory mods give a button of its own.
+    local around = inventory
+    for _ = 1, MAX_NESTING + 1 do
+        local held = around:getContainingItem()
+        if not held then break end
+        around = held:getContainer()
+        if CF.isCoolerBag(held) then
+            CF.processItem(held, around ~= nil and containerIsCold(outermostContainer(around)), 0)
+            return passWork > 0
+        end
+        if not around then break end
     end
 
     CF.processContainer(inventory, containerIsCold(inventory), 0)

@@ -73,11 +73,34 @@ local function request(player, address, item)
     return true
 end
 
+-- How often, in real time, one container is walked. The loot window rebuilds on every step
+-- and every turn, and an in-game minute is a couple of seconds at the default day length but
+-- a fraction of one asleep or under fast forward, so without this a stocked room is walked
+-- item by item many times a second. A pass is worked out from a timestamp, so one skipped
+-- here is made up in full by the next. A container coming into view for the first time is
+-- not in the table and is walked at once.
+--
+-- The table is thrown away whole when its time is up, so it never holds on to more than
+-- the containers of the last couple of seconds.
+local WALK_MS = 2000
+local WALKED = "walked a moment ago"
+local walked, walkedSince = {}, nil
+
+local function walkedLately(inventory)
+    local now = getTimestampMs()
+    if walkedSince == nil or now - walkedSince >= WALK_MS then
+        walked, walkedSince = {}, now
+    end
+    if walked[inventory] then return true end
+    walked[inventory] = true
+    return false
+end
+
 -- Only the things the mod actually has work for, so a floor covered in loot does not
 -- turn into a floor covered in packets.
 local function worthTicking(item)
     return CF.isCoolerBag(item) or CF.icePower(item) ~= nil
-        or item:getModData().tcFreezing == true
+        or CF.isFreezingWater(item)
 end
 
 -- Every container this client can see is ticked here, whoever owns it. The pass works
@@ -98,6 +121,8 @@ local function process(player, inventory)
     -- CF.isUIContainer - so it is skipped here rather than deeper down, which also spares
     -- the server a nudge for a container it cannot look up.
     if CF.isUIContainer(inventory) then return "skipped, a UI listing" end
+
+    if walkedLately(inventory) then return WALKED end
 
     local work = CF.processTopLevel(inventory)
 
@@ -274,8 +299,11 @@ local function onEveryOneMinute()
         local player = getSpecificPlayer(playerNum)
         if player and CF.placed(player) then
             if playerNum == 0 then checkServerVersion(player) end
-            CF.processTopLevel(player:getInventory())
-            reportCarried(playerNum, player)
+            -- Reported only right after a pass: the inventory window ages food by itself in
+            -- between, and the server would take that for the settled number.
+            if process(player, player:getInventory()) ~= WALKED then
+                reportCarried(playerNum, player)
+            end
             sweepNearby(playerNum, player)
 
             local loot = getPlayerLoot(playerNum)
@@ -293,7 +321,7 @@ local function onEveryOneMinute()
                 local parts = {}
                 for _, key in ipairs({ "ticked, server nudged", "ticked, floor nudged",
                                        "ticked, no nudge", "ticked, nothing to nudge",
-                                       "skipped, a UI listing", "empty" }) do
+                                       "skipped, a UI listing", WALKED, "empty" }) do
                     if counts[key] then parts[#parts + 1] = counts[key] .. " " .. key end
                 end
                 if #parts > 0 then

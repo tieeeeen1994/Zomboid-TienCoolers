@@ -7,7 +7,17 @@ GameTime = { getInstance = function() return { getWorldAgeHours = function() ret
 -- Reworked Ice is off by default, and tested switched on near the end. Everything
 -- before that plays the game as it was before it.
 SandboxVars = { FoodRotSpeed = 3, TienCoolers = {} }
-function getClimateManager() return { getTemperature = function() return 20.0 end } end
+-- The weather, and what the air is where a square says so: `square.air` is a heated room or
+-- a stove, `vehicle.air` a car's cabin. The real one also works both out of the weather.
+weather = { temp = 20.0 }
+function getClimateManager()
+    return {
+        getTemperature = function() return weather.temp end,
+        getAirTemperatureForSquare = function(_, square, vehicle)
+            return vehicle and vehicle.air or square.air or weather.temp
+        end,
+    }
+end
 function ZombRand(n) return 12345 end
 function getText(k) return k end
 -- net.translated is what a client has and a dedicated server does not.
@@ -289,6 +299,7 @@ function newPlayer(num, isLocal)
     player.square = squareAt(-1, -1, 0)
     function player:getUsername() return "player" .. num end
     function player:getInventory() return self.inventory end
+    function player:getVehicle() return self.vehicle end
     function player:getPlayerNum() return num end
     net.players[num] = player
     -- A local player counts as placed only once it has been updated (CF.placed), and a
@@ -385,7 +396,23 @@ function newItem(fullType, cls)
 end
 
 function Item:getFullType() return self.fullType end
-function Item:getModData() return self.md end
+-- getModData() makes a table on an item that has none, which is what net.modDataMade
+-- counts: a pass over ordinary loot should make none.
+function Item:getModData()
+    if not self:hasModData() then net.modDataMade = (net.modDataMade or 0) + 1 end
+    return self.md
+end
+function Item:hasModData()
+    for _ in pairs(self.md) do return true end
+    return false
+end
+-- Food.freezingTime, 0 to 100, and the frozen flag setFreezingTime moves at either end.
+function Item:getFreezingTime() return self.freezing or 0 end
+function Item:setFreezingTime(v)
+    if v >= 100 then v, self.frozen = 100, true elseif v <= 0 then v, self.frozen = 0, false end
+    self.freezing = v
+end
+function Item:setFrozen(v) self.frozen = v end
 function Item:getContainer() return self.container end
 function Item:getInventory() return self.inventory end
 function Item:getAge() return self.age end
@@ -422,9 +449,18 @@ function Item:updateAge()
 
     local delta = clock.hours - self.lastAged
     self.lastAged = clock.hours
-    if delta <= 0 or self.frozen then return end
+    if delta <= 0 then return end
 
+    -- Food.updateFreezing, which runs first: an hour and a half to thaw, twice that in a
+    -- powered fridge, and nothing at all in a powered freezer.
     local outer = outermostContainer(self)
+    if (self.freezing or 0) > 0 and not (outer and outer:isFreezer() and outer:isPowered()) then
+        local hours = 1.5
+        if outer and outer:isFridge() and outer:isPowered() then hours = 3.0 end
+        self:setFreezingTime(self.freezing - delta / hours * 100)
+    end
+    if self.frozen then return end
+
     if outer and (outer:isFridge() or outer:isFreezer()) and outer:isPowered() then
         delta = delta * (SIM_FRIDGE_FACTOR[SandboxVars.FridgeFactor] or 0.2)
     end
@@ -2782,5 +2818,259 @@ function checkTrunkCooler()
     net.client, net.server = false, false
 end
 checkTrunkCooler()
+
+-- 1.5.6. A lunchbox in a cooler is as cold as the steak beside it, a cooler in a cooler
+-- keeps its own ice, and a report carries both.
+function checkNested()
+    local function steakIn(container)
+        local steak = newItem("Base.Steak", { InventoryItem = true, Food = true })
+        steak.offAgeMax, steak.lastAged = 1000, clock.hours
+        return container:add(steak)
+    end
+    clock.hours = 2000
+    local cooler, box, inner = newBag("Base.Cooler"), newBag("Base.Lunchbox"), newBag("Base.Cooler")
+    cooler.inventory:add(box)
+    cooler.inventory:add(inner)
+    cooler.inventory:AddItem(CF.ICE_BAG)
+    local loose, boxed, warm = steakIn(cooler.inventory), steakIn(box.inventory), steakIn(inner.inventory)
+
+    CF.processItem(cooler, false, 0)
+    clock.hours = clock.hours + 24
+    CF.processItem(cooler, false, 0)
+    passed = report("food in a lunchbox in a cooler rots like the food beside it",
+        boxed:getAge(), loose:getAge(), 0.000001) and passed
+    passed = report("  which is slowed", loose:getAge(), 0.6, 0.001) and passed
+    passed = report("  and an inner cooler with no ice of its own slows nothing",
+        warm:getAge(), 1.0, 0.001) and passed
+
+    -- Ice in the lunchbox counts too, melts at the cooler's rate and is cleared away.
+    local nested = newBag("Base.Cooler")
+    local bag = newBag("Base.Lunchbox")
+    nested.inventory:add(bag)
+    local ice = bag.inventory:AddItem(CF.ICE_BAG)
+    CF.processItem(nested, false, 0)
+    clock.hours = clock.hours + 24
+    CF.processItem(nested, false, 0)
+    passed = report("ice in a bag in a cooler melts at the cooler's rate", CF.getCharge(ice), 0.5, 0.001) and passed
+    -- A mod that gives the lunchbox its own loot button hands the pass its inside.
+    CF.processTopLevel(bag.inventory)
+    clock.hours = clock.hours + 1
+    CF.processTopLevel(bag.inventory)
+    passed = report("  also when the bag is walked by itself", CF.getCharge(ice), 0.5 - 1 / 48, 0.001) and passed
+    clock.hours = clock.hours + 48
+    CF.processItem(nested, false, 0)
+    passed = reportStr("  and is cleared away when spent", #bag.inventory.list, 0) and passed
+
+    local pack = newContainer("bag")
+    pack:add(cooler)
+    local reports = CF.reportCarried(pack)
+    local ids = {}
+    for _, r in ipairs(reports) do
+        for _, e in ipairs(r.items) do ids[e.id] = r.id end
+    end
+    passed = reportStr("a report covers the lunchbox's food", ids[boxed:getID()], cooler:getID()) and passed
+    passed = reportStr("  and the inner cooler answers for itself", ids[warm:getID()], inner:getID()) and passed
+end
+checkNested()
+
+-- Frozen food on ice thaws slower: 1.5 h in the open, 2 h at the default strength, and
+-- never slower than the 3 h of a powered fridge.
+function checkThaw()
+    local function run(strength, hours, step, ice)
+        SandboxVars.TienCoolers.CoolStrength = strength
+        clock.hours = 3000
+        local cooler = newBag("Base.Cooler")
+        if ice then cooler.inventory:AddItem(CF.ICE_BAG) end
+        local meat = newItem("Base.Steak", { InventoryItem = true, Food = true })
+        meat.offAgeMax, meat.lastAged = 1000, clock.hours
+        meat:setFreezingTime(100)
+        cooler.inventory:add(meat)
+        CF.processItem(cooler, false, 0)
+        for _ = 1, math.floor(hours / step + 0.5) do
+            clock.hours = clock.hours + step
+            CF.processItem(cooler, false, 0)
+        end
+        SandboxVars.TienCoolers.CoolStrength = nil
+        return meat, cooler
+    end
+    passed = report("frozen food without ice thaws at the game's rate",
+        run(nil, 1, 1 / 60, false):getFreezingTime(), 100 - 100 / 1.5, 0.01) and passed
+    passed = report("  slower on ice", run(nil, 1, 1 / 60, true):getFreezingTime(), 50, 0.01) and passed
+    passed = report("  at full strength like a fridge", run(1.0, 1, 1 / 60, true):getFreezingTime(),
+        100 - 100 / 3, 0.01) and passed
+    passed = report("  and not at all with the strength at 0", run(0.0, 1, 1 / 60, true):getFreezingTime(),
+        100 - 100 / 1.5, 0.01) and passed
+
+    -- One look after an hour and three quarters: the game had it thawed and ageing.
+    local meat, cooler = run(nil, 1.75, 1.75, true)
+    passed = report("  the same after one long gap", meat:getFreezingTime(), 12.5, 0.01) and passed
+    passed = reportStr("  and it is still frozen", meat:isFrozen(), true) and passed
+    passed = report("  and has not aged", meat:getAge(), 0, 0.000001) and passed
+
+    -- Thawed somewhere else and put back: stays thawed, and keeps the age it gained.
+    cooler.inventory:Remove(meat)
+    clock.hours = clock.hours + 24
+    meat:updateAge()
+    CF.processItem(cooler, false, 0)
+    cooler.inventory:add(meat)
+    clock.hours = clock.hours + 1 / 60
+    CF.processItem(cooler, false, 0)
+    passed = reportStr("food that thawed outside does not refreeze in a cooler", meat:isFrozen(), false) and passed
+    passed = report("  nor get its ageing back", meat:getAge(), 1.0, 0.01) and passed
+
+    -- The server's copy of a carried cooler takes the client's word, within limits.
+    local function serverSide(claim, hours)
+        me.inventory.list = {}
+        local copy, held = run(nil, 0, 1, true)
+        me.inventory:add(held)
+        local tag = held.md.tcId
+        local function say(thaw)
+            handlers.OnClientCommand("TienCoolers", "carried", me, { coolers = {
+                { id = held:getID(), tag = tag, items = { { id = copy:getID(), age = 0, thaw = thaw } } } } })
+        end
+        say(100)
+        clock.hours = clock.hours + hours
+        say(claim)
+        me.inventory.list = {}
+        return copy
+    end
+    passed = report("the server takes a carried cooler's thawing from its client",
+        serverSide(50, 1):getFreezingTime(), 50, 0.01) and passed
+    passed = report("  but no more than a cooler could have kept", serverSide(100, 1):getFreezingTime(),
+        50, 0.01) and passed
+    local copy = serverSide(12.5, 1.75)
+    passed = reportStr("  and keeps it frozen where its own copy had thawed", copy:isFrozen(), true) and passed
+    passed = report("  without ageing it", copy:getAge(), 0, 0.000001) and passed
+    passed = reportStr("  while long thawed food stays thawed", serverSide(100, 10):isFrozen(), false) and passed
+    passed = report("  as does a report that says nothing of it", serverSide(nil, 1):getFreezingTime(),
+        100 - 100 / 1.5, 0.01) and passed
+end
+checkThaw()
+
+-- Ice goes by the air around it, and does not melt at or below freezing.
+function checkAir()
+    local function left(prepare, hours)
+        clock.hours = 4000
+        local cooler = newBag("Base.Cooler")
+        local ice = cooler.inventory:AddItem(CF.ICE_BAG)
+        prepare(cooler)
+        CF.processItem(cooler, false, 0)
+        clock.hours = clock.hours + hours
+        CF.processItem(cooler, false, 0)
+        return CF.getCharge(ice), cooler
+    end
+    local function onGround(air)
+        return function(cooler)
+            dropOnGround(cooler, 40, 40, 0)
+            squareAt(40, 40, 0).air = air
+        end
+    end
+    weather.temp = -15
+    local charge = left(onGround(nil), 240)
+    passed = report("ice does not melt below freezing", charge, 1.0, 0.000001) and passed
+    passed = report("  but does in a heated room", (left(onGround(20), 24)), 0.5, 0.001) and passed
+
+    local loose = newItem(CF.ICE_BAG, { InventoryItem = true, DrainableComboItem = true })
+    CF.tickIce(loose, false)
+    clock.hours = clock.hours + 24
+    CF.tickIce(loose, false)
+    passed = report("  nor does loose ice", CF.getCharge(loose), 1.0, 0.000001) and passed
+
+    -- Deep in a backpack it is the player's air, and in a car the car's.
+    local function carried(cooler)
+        local pack = me.inventory:add(newBag("Base.Backpack"))
+        pack.inventory:add(cooler)
+        -- Dropped once before: the old spot is still the bag's parent and must not count.
+        cooler.inventory.parent = { getSquare = function() return { air = 40 } end }
+    end
+    passed = report("  nor in a pack out in the cold", (left(carried, 24)), 1.0, 0.000001) and passed
+    me.vehicle = { air = 20 }
+    passed = report("  but does with the player in a warm car", (left(carried, 24)), 0.5, 0.001) and passed
+    me.vehicle, me.inventory.list = nil, {}
+    local car = { __cls = { BaseVehicle = true }, air = 20 }
+    function car:getSquare() return squareAt(41, 40, 0) end
+    local trunk = newContainer("TruckBed")
+    trunk.parent = car
+    passed = report("  and in a warm car's trunk", (left(function(c) trunk:add(c) end, 24)), 0.5, 0.001) and passed
+
+    -- Frozen solid is still cold: the food beside it keeps its slower rot.
+    local _, cooler = left(onGround(nil), 0)
+    local steak = newItem("Base.Steak", { InventoryItem = true, Food = true })
+    steak.offAgeMax, steak.lastAged = 1000, clock.hours
+    cooler.inventory:add(steak)
+    clock.hours = clock.hours + 1 / 60
+    CF.processItem(cooler, false, 0)
+    clock.hours = clock.hours + 24
+    CF.processItem(cooler, false, 0)
+    passed = report("  and unmelting ice still cools", steak:getAge(), 0.6, 0.002) and passed
+    weather.temp = 20.0
+end
+checkAir()
+
+-- The loot window rebuilds on every step and turn. Each container is walked once in a
+-- couple of real seconds, and ordinary loot gets no modData from being walked past.
+function checkThrottle()
+    net.ms = net.ms + 60000
+    clock.hours = 5000
+    local crate = newWorldContainer(60, 60, 0, "crate")
+    for _ = 1, 20 do crate:add(newItem("Base.Nails", { InventoryItem = true })) end
+    local walks, getItems = 0, crate.getItems
+    function crate:getItems()
+        walks = walks + 1
+        return getItems(self)
+    end
+    local window = { player = 0, backpacks = { { inventory = crate } } }
+
+    net.modDataMade = 0
+    handlers.OnRefreshInventoryWindowContainers(window, "end")
+    local once = walks
+    passed = reportStr("a container coming into view is walked at once", once > 0, true) and passed
+    passed = reportStr("  making no modData on plain loot", net.modDataMade, 0) and passed
+    for _ = 1, 50 do handlers.OnRefreshInventoryWindowContainers(window, "end") end
+    passed = reportStr("  and not again on every rebuild", walks, once) and passed
+    local other = newWorldContainer(61, 60, 0, "crate")
+    local otherWalks, otherItems = 0, other.getItems
+    function other:getItems()
+        otherWalks = otherWalks + 1
+        return otherItems(self)
+    end
+    window.backpacks[2] = { inventory = other }
+    handlers.OnRefreshInventoryWindowContainers(window, "end")
+    passed = reportStr("  though one beside it is", otherWalks > 0, true) and passed
+    net.ms = net.ms + 2000
+    handlers.OnRefreshInventoryWindowContainers(window, "end")
+    passed = reportStr("  and it is again two seconds later", walks, once * 2) and passed
+end
+checkThrottle()
+
+-- "Spawn Ice in Freezers" is read before a continued single player save has loaded its
+-- settings, so it has to be put right once it has.
+function checkIceLoot()
+    ProceduralDistributions = { list = {
+        FreezerGeneric = { items = { "Base.Steak", 10, "Base.Icecream", 5 } } } }
+    local parses = 0
+    ItemPickerJava = { Parse = function() parses = parses + 1 end }
+    dofile(MEDIA .. "server/TienCoolers/TienCooler_Distributions.lua")
+    local items = ProceduralDistributions.list.FreezerGeneric.items
+    local function contents() return table.concat(items, " ") end
+
+    handlers.OnPreDistributionMerge()
+    passed = reportStr("ice goes into the freezer lists", contents(),
+        "Base.Steak 10 Base.Icecream 5 TienCoolers.IceBag 3") and passed
+    handlers.OnInitGlobalModData()
+    passed = reportStr("  and nothing is read again when the setting agrees", parses, 0) and passed
+
+    SandboxVars.TienCoolers.SpawnIceInLoot = false
+    handlers.OnInitGlobalModData()
+    passed = reportStr("  a save with it off takes it back out", contents(),
+        "Base.Steak 10 Base.Icecream 5") and passed
+    passed = reportStr("  and has the lists read again", parses, 1) and passed
+    SandboxVars.TienCoolers.SpawnIceInLoot = nil
+    handlers.OnPreDistributionMerge()
+    handlers.OnPreDistributionMerge()
+    passed = reportStr("  and it is never in there twice", contents(),
+        "Base.Steak 10 Base.Icecream 5 TienCoolers.IceBag 3") and passed
+end
+checkIceLoot()
 
 print(passed and "\nALL CHECKS PASSED" or "\nCHECKS FAILED")

@@ -88,6 +88,49 @@ applies a couple of days of *melting* the moment it lands in your hands - and a 
 about nine hours outside a cooler, so it is destroyed by the act of picking it up. The
 freezer that was keeping it is exactly where the gap was spent.
 
+### Ice melts by the air around it
+
+`CF.tempMult(item)` turns the air temperature into a melting speed: `0.5 + t / 40`, which is
+1 at 20 C, at most 2, and nothing at all at 0 C or below. Ice that is not melting still cools.
+
+The temperature is `ClimateManager.getAirTemperatureForSquare(square, vehicle)`, the number
+the game works a character's own temperature out from: the weather outdoors, the room
+indoors, a car's cabin in a car, plus any heat source nearby. `whereabouts` finds the square
+and the car by climbing out of the bags, asking for the containing item before the parent,
+because a bag that was dropped once keeps that spot as its container's parent. Up to 1.5.5 it
+was `getTemperature()`, the outdoor weather, wherever the cooler stood. The whole of a long
+absence is still charged at the temperature of the moment somebody looks.
+
+### Frozen food thaws slower
+
+`Food.updateFreezing`, the first thing `updateAge()` does, takes `freezingTime` from 100 to 0
+in an hour and a half, or three hours in a powered fridge. It asks the outermost container
+too, so a cooler never counted. `slowThaw` gives part of it back the way `CF.ageFood` gives
+back ageing, from a note of its own (`tcThaw`).
+
+- The scale is `CF.thawFactor()`, `1 - strength * 0.5`: a Cooling Strength of 1 matches the
+  powered fridge's three hours and the default 0.5 makes it two. `CF.coolFactor` would not do,
+  because a fridge slows rot to a fifth but thawing only to a half, and a cooler never beats a
+  fridge.
+- The game stops counting at 0, so after a gap long enough to thaw the food the measured
+  thawing is short. `slowThaw` then works out where the cooler would have had it. If that is
+  still above 0 the food is frozen again (`tcFrozen` says it was) and its ageing is taken back.
+- More thawing than the interval has room for happened somewhere else, and is left alone: food
+  that comes back thawed stays thawed.
+
+### Bags in a cooler
+
+`coolerContents` lists what a cooler keeps cold: everything in it and in the bags in it. Up to
+1.5.5 only the top level was walked, so food in a lunchbox in an iced cooler rotted at full
+speed and ice in there was neither used nor counted. A cooler inside a cooler is not opened. It
+has its own ice, `tcId` and clock, so it gets a pass and a report entry of its own.
+`CF.processTopLevel` climbs from a bag to the cooler around it, for the inventory mods that
+give every nested bag a button.
+
+One gap is the game's: for a bag inside a bag out in the world, the server's container packets
+name a container that cannot be looked up, so a spent bag of ice cleared out of a lunchbox in a
+cooler on the floor stays visible to clients, inert, until they load the area again.
+
 ### A drainable cannot hold the charge
 
 The bag of ice is a `DrainableComboItem` so the vanilla UI draws a familiar bar for it,
@@ -184,6 +227,15 @@ game it did not - it bought you 0.2 and no more. Renaming the option to `CoolStr
 1.4.0 also means an existing save falls through to the new default instead of reading its
 old 0.25 on a scale where that now means something close to the opposite.
 
+### Ice in freezer loot
+
+`TienCooler_Distributions.lua` adds the bag of ice to the freezer lists at
+`OnPreDistributionMerge` and checks again at `OnInitGlobalModData`. `IsoWorld.init` fires the
+first *before* it loads a save's sandbox settings, and `ItemPickerJava.Parse()` reads the lists
+right after, so continuing a single player save with `SpawnIceInLoot` off always got the default,
+on. The second look has the settings, corrects the lists and calls `Parse()` again only if it
+changed something. Dedicated servers and new games know the setting from the start.
+
 ### The blue tint
 
 `ISInventoryPane` tints an item's row blue whenever `getHeat() < 1`, at the strength of
@@ -233,7 +285,7 @@ Three things drive a pass, and the order matters:
 | driver | what it reaches |
 | --- | --- |
 | `EveryOneMinute` -> the player's own inventory | coolers and ice you are carrying |
-| `EveryOneMinute` -> a sweep of the squares around the player | fridges, freezers, crates, car trunks, anything set down on the floor |
+| `EveryOneMinute` -> a sweep of the squares around the player | fridges, freezers, crates, anything set down on the floor (a car trunk only once its window is open) |
 | `OnRefreshInventoryWindowContainers` | whatever the loot window just rebuilt, so opening a container shows it up to date at once; the player's own inventory window is skipped (see below) |
 
 The rebuild event fires for the player's own inventory window as well, far more often than
@@ -247,6 +299,15 @@ skipped. `CF.processCooler` also returns straight after its ice and label upkeep
 game time has passed since its last pass, so a cooler reached several ways in one frame
 walks its food once: `Food.updateAge` searches the cell's whole list of processed items
 for every chilled item it is called on.
+
+The client walks one container at most once every `WALK_MS` (two real seconds), whichever
+driver asks (`walkedLately`, in `process`). The loot window rebuilds on every step and turn,
+and an in-game minute is a fraction of a second asleep or under fast forward, so a stocked room
+was walked item by item many times a second. A container coming into view for the first time is
+walked at once, and a skipped pass is made up by the next. A carried report goes out only right
+after a pass, because the inventory window ages food by itself in between. The passes read
+plain loot through `CF.notes`, which asks `hasModData()` first: `getModData()` creates a table
+on every item that has none.
 
 The sweep is deliberately cheap, because `EveryOneMinute` is an *in-game* minute - about
 two and a half real seconds at the default day length, less on a short one. Three things
@@ -559,6 +620,7 @@ A report is the client's word, so the server holds it to what a cooler could hav
 | reported | accepted between |
 | --- | --- |
 | age of a piece of food | the server's own copy aged at the open-air rate, and that less the most the best cooler could have saved since the server last heard about this food (`tcReported`), or at most an hour for food it has not heard about yet |
+| how frozen it still is | the server's own copy, and that plus the most the best cooler could have kept since then, never above where it was last settled (`tcThaw`) |
 | charge of a cold source | zero and the charge the server's copy already holds, since nothing a player carries is in a freezer |
 
 Charges are written with `CF.storeCharge`, which sends nothing back. Answering with
@@ -734,7 +796,7 @@ standard Steam location. Without it the poster quietly falls back to the drawn c
 `scripts/sim.lua` stubs out the parts of the PZ API the mod touches, loads all three Lua
 files, and asserts the cooling, melting, refreezing, water-to-ice, chill and labelling
 behaviour along with container ownership, addressing, what goes on the wire and the
-client-to-server round trip, tainted ice, plastic bags and meltwater, 321 checks in all. Run it from `scripts/` with any Lua 5.4 host,
+client-to-server round trip, tainted ice, plastic bags and meltwater, 364 checks in all. Run it from `scripts/` with any Lua 5.4 host,
 or with `lupa` from Python:
 
 ```

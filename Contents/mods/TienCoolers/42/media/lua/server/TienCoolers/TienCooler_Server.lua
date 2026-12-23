@@ -80,7 +80,9 @@ end
 -- it can take back no more rot than the best cooler could have saved since the server
 -- last heard about this food, or, for food that has only just gone in, about this cooler.
 -- After a login that interval is the whole absence, which is exactly what needs settling.
-local function acceptAge(food, reported, tag, since, now)
+--
+-- `thaw` is how frozen the client says it still is, or nil for not at all.
+local function acceptAge(food, reported, thaw, tag, since, now)
     food:updateAge()
     local current = food:getAge()
     local md = food:getModData()
@@ -100,6 +102,33 @@ local function acceptAge(food, reported, tag, since, now)
     -- that needs saying: it does not age, so the limit above would otherwise reach back
     -- past where it already stood.
     local settled = md.tcAge
+
+    -- How frozen it is goes by the same rules: no more than the best cooler could have
+    -- kept since then, and never more than it was last settled at, so a report cannot
+    -- freeze anything. A copy that has thawed all the way stopped counting at 0, so that
+    -- one is worked out from where it was settled instead.
+    local frozenNow, frozenThen = food:getFreezingTime(), md.tcThaw
+    if isNumber(thaw) and thaw > frozenNow and isNumber(frozenThen) then
+        local slowed = hours * CF.THAW_RATE * CF.thawFactor()
+        local most = frozenThen - slowed
+        if frozenNow > 0 then most = frozenNow + hours * CF.THAW_RATE - slowed end
+        if most > frozenThen then most = frozenThen end
+        if thaw < most then most = thaw end
+        if most > frozenNow then
+            food:setFreezingTime(most)
+            if md.tcFrozen == true and not food:isFrozen() then
+                food:setFrozen(true)
+                -- Frozen all along, so it has not aged since either.
+                if isNumber(settled) and settled < lowest then lowest = settled end
+            end
+        end
+    end
+    if food:getFreezingTime() > 0 then
+        md.tcThaw, md.tcFrozen = food:getFreezingTime(), food:isFrozen()
+    else
+        md.tcThaw, md.tcFrozen = nil, nil
+    end
+
     if isNumber(settled) and settled <= current and settled > lowest then lowest = settled end
 
     local age = reported
@@ -147,12 +176,12 @@ local function onCarried(player, args)
             for _, entry in ipairs(report.items) do
                 -- Anything not found has just been moved, and the next report covers it.
                 local item = type(entry) == "table" and isNumber(entry.id)
-                    and inside:getItemWithID(entry.id) or nil
+                    and inside:getItemWithIDRecursiv(entry.id) or nil
                 if item then
                     if isNumber(entry.charge) and CF.icePower(item) then
                         melts[#melts + 1] = { item = item, amount = acceptCharge(item, entry.charge, now) }
                     elseif isNumber(entry.age) and instanceof(item, "Food") then
-                        acceptAge(item, entry.age, report.tag, since, now)
+                        acceptAge(item, entry.age, entry.thaw, report.tag, since, now)
                     end
                 end
             end
